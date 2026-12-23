@@ -64,6 +64,9 @@ struct CoupledView: View {
                                          hasRecovery: day?.recovery != nil)
     }
 
+    /// Fork-only (phone-hub): today's sleep score and recovery are waiting (NightHold).
+    private var nightHeld: Bool { NightHoldState.shared.isHeld(day: todayKey) }
+
     /// The last strictly-prior scored recovery day, so a just-rolled-over morning carries yesterday's read
     /// rather than blanking, exactly the anchor Today uses for readiness (#543).
     ///
@@ -76,7 +79,7 @@ struct CoupledView: View {
     private var carriedRecoveryDay: DailyMetric? {
         TodayView.lastScoredRecoveryDay(
             days: repo.days, selectedDayKey: todayKey,
-            isToday: true,   // the Coupled view has no day selector; it is always today
+            isToday: !nightHeld, // the Coupled view has no day selector; always today (no carry while held)
             todayScored: day?.recovery != nil,
             isCalibrating: calibrationNights != nil)
     }
@@ -111,7 +114,7 @@ struct CoupledView: View {
     /// scored day today's own key wins, so Coupled's pill can't diverge from Today's onto yesterday (#787).
     private var readinessLevel: ReadinessEngine.Level {
         let anchor = (isCarryingRecovery ? carriedRecoveryDay?.day : day?.day) ?? Repository.logicalDayKey(Date())
-        return ReadinessEngine.evaluate(days: repo.days, today: anchor).level
+        return ReadinessEngine.evaluate(days: nightHeld ? [] : repo.days, today: anchor).level
     }
 
     var body: some View {
@@ -247,7 +250,11 @@ struct CoupledView: View {
     /// seeds. Nothing when today's own score is showing.
     @ViewBuilder
     private var heroCaption: some View {
-        if isCarryingRecovery, let prior = carriedRecoveryDay {
+        if nightHeld { // fork-only (phone-hub)
+            Text(NightHold.waitingDetail)
+                .font(StrandFont.footnote)
+                .foregroundStyle(StrandPalette.textTertiary)
+        } else if isCarryingRecovery, let prior = carriedRecoveryDay {
             Text(TodayView.carriedCaption(priorDayKey: prior.day, todayKey: todayKey))
                 .font(StrandFont.footnote)
                 .foregroundStyle(StrandPalette.textTertiary)
@@ -434,6 +441,10 @@ struct CoupledView: View {
                                 Text("\(Self.hoursMinutes(sleepNeedForDay)) needed")
                                     .font(StrandFont.subhead)
                                     .foregroundStyle(StrandPalette.textSecondary)
+                            } else if nightHeld { // fork-only (phone-hub)
+                                Text(NightHold.waitingDetail)
+                                    .font(StrandFont.subhead)
+                                    .foregroundStyle(StrandPalette.textSecondary)
                             } else {
                                 Text("No sleep tracked last night")
                                     .font(StrandFont.subhead)
@@ -462,6 +473,7 @@ struct CoupledView: View {
     }
 
     private var sleepAccessibilityLabel: String {
+        if nightHeld { return NightHold.waitingDetail } // fork-only (phone-hub)
         guard let p = sleepPerformance else { return String(localized: "Sleep performance not available") }
         if let asleep = day?.totalSleepMin, asleep > 0 {
             return String(localized: "Sleep performance \(Int(p.rounded())) percent. \(Self.hoursMinutes(asleep)) slept, \(Self.hoursMinutes(sleepNeedForDay)) needed")

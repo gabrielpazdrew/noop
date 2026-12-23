@@ -591,6 +591,12 @@ struct TodayView: View {
         return computeCalibration()
     }
 
+    /// Fork-only (phone-hub): today's sleep score and recovery are waiting (NightHold). Say so everywhere the
+    /// carried "Last night" value would otherwise stand in.
+    private var nightHeld: Bool {
+        selectedDayOffset == 0 && NightHoldState.shared.isHeld(day: displayDay?.day ?? selectedDayKey)
+    }
+
     /// The most recent fully-SCORED recovery day to carry over on TODAY while tonight's recovery hasn't
     /// been computed yet (#543). Right after the logical-day rollover the new day has no recovery (the new
     /// night isn't scored until you wear it tonight), so a baseline-established user, past calibration,
@@ -606,7 +612,7 @@ struct TodayView: View {
         Self.lastScoredRecoveryDay(
             days: repo.days,
             selectedDayKey: selectedDayKey,
-            isToday: selectedDayOffset == 0,
+            isToday: selectedDayOffset == 0 && !nightHeld, // fork-only (phone-hub): no carry while held
             todayScored: displayDay?.recovery != nil,
             isCalibrating: recoveryCalibration != nil)
     }
@@ -849,6 +855,7 @@ struct TodayView: View {
     /// the open sheet. The baselines are now resolved once per refresh, so a body evaluation folds nothing,
     /// and the sheet reads drivers + confidence out of a single sheet-local `let`.
     private func chargeBreakdown() -> (drivers: [ChargeDriver], confidence: ScoreConfidence)? {
+        guard !nightHeld else { return nil } // fork-only (phone-hub)
         guard let row = chargeBreakdownRow else { return nil }
         guard let baselines = repo.chargeBaselines else { return nil }
         return ChargeBreakdownWiring.breakdown(baselines: baselines, row: row, sleepPerfPercent: restScore)
@@ -882,7 +889,8 @@ struct TodayView: View {
     /// a clear state, detail and next step rather than a bare blank when there's no number. `calibrating`
     /// reports the nights REMAINING (seed gate minus banked), never a fabricated value.
     private var chargeScoreState: MetricTileState {
-        MetricTileState.resolve(
+        if nightHeld { return .settling } // fork-only (phone-hub)
+        return MetricTileState.resolve(
             hasTodayValue: displayDay?.recovery != nil,
             calibratingNightsRemaining: recoveryCalibration.map { max(1, Baselines.minNightsSeed - $0) },
             carriedDate: lastScoredRecoveryDay.map { Self.lastChargeDateFmt($0.day) },
@@ -1141,6 +1149,8 @@ struct TodayView: View {
         // key instead (the section header then stamps "Last night · <date>"). Honest: it's the real prior
         // read, not a fabricated today's, and today's own readiness wins the instant tonight is scored.
         let anchor = lastScoredRecoveryDay?.day ?? Repository.logicalDayKey(Date())
+        // Fork-only (phone-hub): no verdict from half a night; an empty history hides the card.
+        if nightHeld { return ReadinessEngine.evaluate(days: [], today: anchor) }
         return ReadinessEngine.evaluate(days: repo.days, today: anchor)
     }
 
@@ -2070,7 +2080,7 @@ struct TodayView: View {
     /// `firstScorableRRDay`) plus fields `displayDay` already carries; the judgement itself is the pure
     /// `Whoop5RR.legacyUnscorableNight`, shared byte for byte with Android.
     private var chargeLegacyRRGap: Bool {
-        guard let d = displayDay, d.recovery == nil else { return false }
+        guard !nightHeld, let d = displayDay, d.recovery == nil else { return false }
         return Whoop5RR.legacyUnscorableNight(strictWhoop5: whoop5StrictRR, day: d.day,
                                               firstRecordedDay: firstRecordedRRDay,
                                               firstScorableDay: firstScorableRRDay,
@@ -2081,7 +2091,7 @@ struct TodayView: View {
     /// deep-stage sleep that night (see `ChargeBreakdownFormat.chargeDeepWindowGap`). Reads only fields
     /// `displayDay` already carries (`avgHrv`, `deepMin`) — no recompute, no new analytics.
     private var chargeDeepWindowGap: Bool {
-        guard let d = displayDay, d.recovery == nil else { return false }
+        guard !nightHeld, let d = displayDay, d.recovery == nil else { return false }
         return ChargeBreakdownFormat.chargeDeepWindowGap(hrvWindow: hrvWindow, avgHrv: d.avgHrv, deepMin: d.deepMin)
     }
 
@@ -2184,7 +2194,9 @@ struct TodayView: View {
                         // deep sleep under the Deep HRV window, both have a known specific cause, so each
                         // taps through to its own explanation rather than the generic empty note. Same
                         // precedence as the note above the rings: no scorable beats outranks no deep sleep.
-                        if chargeLegacyRRGap {
+                        if nightHeld { // fork-only (phone-hub)
+                            explainedScoreNote(.settling)
+                        } else if chargeLegacyRRGap {
                             ChargeLegacyRRGapNote()
                         } else if chargeDeepWindowGap {
                             chargeDeepWindowGapNote
@@ -2867,6 +2879,7 @@ struct TodayView: View {
             let symbol: String = {
                 switch state {
                 case .calibrating:      return "gauge.with.dots.needle.bottom.50percent"
+                case .settling:         return "hourglass"
                 case .carriedLastNight: return "clock.arrow.circlepath"
                 case .needsStrap:       return "exclamationmark.circle"
                 case .scored:           return "info.circle"
@@ -2914,6 +2927,8 @@ struct TodayView: View {
             ScoreStatePill(f.readiness == "Solid" ? .solid : .calibrating, text: "\(f.readiness)")
         } else if score != nil {
             ScoreStatePill(.solid)
+        } else if nightHeld {
+            ScoreStatePill(.calibrating, text: "\(NightHold.waitingTitle)") // fork-only (phone-hub)
         } else if let n = recoveryCalibration {
             ScoreStatePill(.calibrating, text: "Calibrating, \(n) of \(Baselines.minNightsSeed)")
         } else {
@@ -2922,6 +2937,8 @@ struct TodayView: View {
         #else
         if score != nil {
             ScoreStatePill(.solid)
+        } else if nightHeld {
+            ScoreStatePill(.calibrating, text: "\(NightHold.waitingTitle)") // fork-only (phone-hub)
         } else if let n = recoveryCalibration {
             ScoreStatePill(.calibrating, text: "Calibrating, \(n) of \(Baselines.minNightsSeed)")
         } else {
@@ -3077,6 +3094,7 @@ struct TodayView: View {
     /// post-rollover state), so the card mirrors the carried Charge ring instead of reading "No Data".
     /// When today IS scored (or there's nothing to carry) it's today's own `hrvInsightStatus`.
     private func synthesisCardStatus(_ d: DailyMetric?, score: Double?) -> String {
+        if nightHeld { return NightHold.waitingTitle } // fork-only (phone-hub)
         if let prior = lastScoredRecoveryDay {
             return hrvInsightStatus(prior, score: prior.recovery)
         }
@@ -3086,6 +3104,7 @@ struct TodayView: View {
     /// The Synthesis detail line. When carrying a prior scored day it summarises THAT day and appends a
     /// "Last night · <date>" provenance, so the prior read is never silently passed off as today's.
     private func synthesisCardDetail(_ d: DailyMetric?, score: Double?) -> String {
+        if nightHeld { return NightHold.waitingDetail } // fork-only (phone-hub)
         if let prior = lastScoredRecoveryDay {
             return hrvInsightDetail(prior, score: prior.recovery) + " " + carriedCaption(prior) + "."
         }
@@ -3453,6 +3472,8 @@ struct TodayView: View {
         if let s = restScore {
             GlowRing(fraction: s / 100, value: s, format: { "\(Int($0.rounded()))" },
                      color: StrandPalette.restColor, diameter: diameter, lineWidth: diameter * 0.10)
+        } else if nightHeld { // fork-only (phone-hub)
+            emptyHeroRing(diameter: diameter) { ringSettling }
         } else if displayDay?.recovery != nil {
             // #898: an aggregate-import user (a daily HRV/RHR import, no in-bed session) gets a Charge from
             // WatchRecovery but NO sleep_performance, so Rest read a bare "No data" next to a lit Charge ,
@@ -3533,6 +3554,12 @@ struct TodayView: View {
     /// the arc fraction and the gauge's "of N" caption so both follow the toggle (#313).
     private var effortGaugeMax: Double { effortScale == .whoop ? 21 : 100 }
 
+    /// Fork-only (phone-hub): the ring's centre label while today's scores wait.
+    private var ringSettling: some View {
+        Text(NightHold.waitingTitle).font(StrandFont.headline).foregroundStyle(StrandPalette.textSecondary)
+            .lineLimit(1).minimumScaleFactor(0.7).fixedSize()
+    }
+
     /// Honest overlay shown over the Charge ring when today's recovery is nil: either the calibrating
     /// count or No data. The carried last-scored Charge case is NOT handled here anymore: chargeRing now
     /// intercepts it and draws a dimmed FILLED ring (so it reads like the Rest ring, not a bare number on
@@ -3540,7 +3567,9 @@ struct TodayView: View {
     @ViewBuilder
     private func ringEmptyOverlay(d: DailyMetric?, diameter: CGFloat) -> some View {
         VStack(spacing: 3) {
-            if let n = recoveryCalibration {
+            if nightHeld {
+                ringSettling // fork-only (phone-hub)
+            } else if let n = recoveryCalibration {
                 // "Calibrating" is a long word for the ring's interior, it reads as the centre label, with
                 // the same lineLimit/scaleFactor guard so it never wraps, then its "N of 4" subtitle below.
                 Text("Calibrating").font(StrandFont.headline).foregroundStyle(StrandPalette.textPrimary)
@@ -3927,7 +3956,7 @@ struct TodayView: View {
                 caption: d?.recovery.map { StrandPalette.recoveryState($0).capitalized }
                     ?? recoveryCalibration.map { _ in String(localized: "Calibrating") }
                     ?? carried.map { $0.caption }
-                    ?? Self.needsStrapCaption,
+                    ?? (nightHeld ? NightHold.waitingTitle : Self.needsStrapCaption),
                 accent: d?.recovery.map { StrandPalette.recoveryColor($0) }
                     ?? carried.map { StrandPalette.recoveryColor($0.value) } ?? StrandPalette.textPrimary,
                 sparkline: sparks["recovery"],
@@ -3966,6 +3995,7 @@ struct TodayView: View {
                 // than a bare blank, so the tile always carries a state.
                 caption: restIsPendingSync
                     ? String(localized: "Pending sync · strap history still offloading")
+                    : nightHeld ? NightHold.waitingTitle // fork-only (phone-hub)
                     : (restScore != nil ? restCaption(d)
                         : (buildingHint(.rest) ?? restCaption(d) ?? Self.needsStrapCaption)),
                 accent: restScore.map { StrandPalette.recoveryColor($0) } ?? StrandPalette.textPrimary,
@@ -4933,7 +4963,7 @@ struct TodayView: View {
         // to the No-Data state instead of freezing.
         let restScoreLocal = Self.freshRestScore(
             todayValue: restByDay[selectedDayKey], lastDay: restSeries.last?.day,
-            lastValue: restSeries.last?.value, isTodaySelected: selectedDayOffset == 0,
+            lastValue: restSeries.last?.value, isTodaySelected: selectedDayOffset == 0 && !nightHeld,
             todayKey: selectedDayKey)
         restScore = restScoreLocal
 
@@ -5771,6 +5801,8 @@ enum MetricTileState: Equatable {
     case scored
     /// Baselines still cold-start: `nightsRemaining` more nights until the score is personal. No number.
     case calibrating(nightsRemaining: Int)
+    /// Fork-only (phone-hub): today's night is scored but held until the wearer is clearly up. No number.
+    case settling
     /// A prior scored day shown pre-tonight (#543 carry-over). `date` is that scored day's own date.
     /// `stale` is true when that day is older than the freshness cap (#779): the carry is still shown so the
     /// recovery side isn't a bare blank, but it's relabelled "Latest sleep" so a weeks-old import is never
@@ -5785,6 +5817,7 @@ enum MetricTileState: Equatable {
         switch self {
         case .scored:                       return nil
         case .calibrating:                  return "Calibrating"
+        case .settling:                     return LocalizedStringKey(NightHold.waitingTitle)
         case .carriedLastNight(let date, let stale):
             // A LocalizedStringKey literal so the extractor catalogues the "Latest sleep · %@" /
             // "Last night · %@" format keys; the rendered English string is unchanged.
@@ -5798,6 +5831,8 @@ enum MetricTileState: Equatable {
         switch self {
         case .scored:
             return nil
+        case .settling:
+            return LocalizedStringKey(NightHold.waitingDetail)
         case .calibrating(let n):
             // Whole-phrase singular/plural variants, never a stitched "night(s)" fragment, so each
             // reads as one clean catalog key and still pluralises honestly.
@@ -5820,6 +5855,8 @@ enum MetricTileState: Equatable {
         switch self {
         case .scored:
             return nil
+        case .settling:
+            return "\(NightHold.waitingTitle). \(NightHold.waitingDetail)"
         case .calibrating(let n):
             // Whole-string singular/plural variants, one key each, never a stitched tail fragment.
             return n == 1

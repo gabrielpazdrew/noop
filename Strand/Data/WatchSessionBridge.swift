@@ -150,6 +150,7 @@ final class WatchSessionBridge: NSObject, ObservableObject {
             let restSeries = await model.repo.exploreSeries(key: "sleep_performance", source: model.deviceId)
             let restByDay = Dictionary(restSeries.map { ($0.day, $0.value) }, uniquingKeysWith: { _, last in last })
             let anchorIsToday = day.day == Repository.localDayKey(now)
+                && !NightHoldState.shared.isHeld(day: day.day) // fork-only (phone-hub): no borrowed Rest while held
             restScore = TodayView.freshRestScore(
                 todayValue: restByDay[day.day], lastDay: restSeries.last?.day,
                 lastValue: restSeries.last?.value, isTodaySelected: anchorIsToday, todayKey: day.day)

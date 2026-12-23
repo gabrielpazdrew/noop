@@ -64,6 +64,7 @@ extension WidgetSnapshot {
             let restSeries = await model.repo.exploreSeries(key: "sleep_performance", source: "my-whoop")
             let restByDay = Dictionary(restSeries.map { ($0.day, $0.value) }, uniquingKeysWith: { _, last in last })
             let anchorIsToday = day.day == Repository.localDayKey(now)
+                && !NightHoldState.shared.isHeld(day: day.day) // fork-only (phone-hub): no borrowed Rest while held
             restScore = restByDay[day.day] ?? (anchorIsToday ? restSeries.last?.value : nil)
         }
         // #313: honour the user's Effort scale at publish time. The widget extension cannot read the

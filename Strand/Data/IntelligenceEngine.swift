@@ -301,6 +301,8 @@ final class IntelligenceEngine: ObservableObject {
     /// optionally tagged with the TestDomain so the Sleep/Battery emitters land under their profile tag.
     var diagnosticSink: ((String, TestDomain?) -> Void)?
 
+    let nightHoldWatcher = NightHoldWatcher() // fork-only (phone-hub)
+
     init(repo: Repository, profile: ProfileStore, deviceId: String) {
         self.repo = repo; self.profile = profile; self.deviceId = deviceId
     }
@@ -796,6 +798,7 @@ final class IntelligenceEngine: ObservableObject {
                 }
             }
         }
+        nightHoldWatcher.startIfHeld() // fork-only (phone-hub)
         guard let store = await repo.storeHandle() else { note = String(localized: "No on-device store yet."); return }
         guard let hrvCfg = Baselines.metricCfg["hrv"],
               let rhrCfg = Baselines.metricCfg["resting_hr"],
@@ -823,7 +826,9 @@ final class IntelligenceEngine: ObservableObject {
         // line asserting `newData` and the gate deciding whether to run must be the SAME comparison by
         // construction, not by the reader checking for an `await`. Twin of the Android AppViewModel hoist.
         let storedWatermark = UserDefaults.standard.string(forKey: Self.analyzeWatermarkKey)
-        if !force, !wmKey.isEmpty, storedWatermark == wmKey {
+        // Fork-only (phone-hub): a held night's cap release is due by the clock, with no new data to see.
+        let holdCapDue = NightHoldState.shared.capIsDue(now: Int(Date().timeIntervalSince1970))
+        if !force, !holdCapDue, !wmKey.isEmpty, storedWatermark == wmKey {
             return
         }
         // #1196/#1146: a FORCED post-offload pass can opt into the same fingerprint gate. An empty/duplicate
@@ -834,7 +839,7 @@ final class IntelligenceEngine: ObservableObject {
         // `skipIfUnchanged` to the post-offload caller (refreshAfterCompletedBackfill) ONLY, so an
         // import/edit/settings/recalibrate re-score — which changes scores WITHOUT changing the HR
         // fingerprint — always runs. Twin of the Android WhoopBleClient post-offload `newData` gate.
-        if force, skipIfUnchanged, !wmKey.isEmpty, storedWatermark == wmKey {
+        if force, skipIfUnchanged, !holdCapDue, !wmKey.isEmpty, storedWatermark == wmKey {
             // #2238: name the caller that actually skipped. This label was hardcoded while the post-offload
             // path was the only one opting in; the resume opts in now, and a skip reported under someone
             // else's name is the same wrong-caller trail #1538 lost three nights to.
@@ -2492,6 +2497,22 @@ final class IntelligenceEngine: ObservableObject {
             out[index] = out[index].withLegacyScore(hrv: snapshot.avgHrv, recovery: snapshot.recovery)
         }
 
+        // Fork-only (phone-hub): today's sleep score and recovery wait until the wearer is clearly up (NightHold).
+        // Only what is saved and shown is held: `dailies` still feeds the weekly rollups below.
+        let holdDay = AnalyticsEngine.dayString(nowLocalMidnight, offsetSec: tzOffset)
+        let nightHold = await Self.nightHoldDecision(
+            daily: persistedDailies.last { $0.day == holdDay },
+            detected: scoredNights.filter { $0.daily.day == holdDay }.flatMap { $0.cachedSleep },
+            edited: Self.editedRowsForDay(editedRows, day: holdDay, tzOffsetSeconds: tzOffset),
+            owner: resolvedScoreOwnerByDay[holdDay] ?? regActiveId, store: store, now: now,
+            offsetSec: tzOffset, habitualMidsleepSec: habitualMidsleepSec)
+        if nightHold.isHeld {
+            persistedDailies = persistedDailies.map { $0.day == holdDay ? $0.withNightHeld() : $0 }
+            out = out.map { $0.day == holdDay ? $0.withNightHeld() : $0 }
+            restPoints.removeAll { $0.day == holdDay && $0.key == "sleep_performance" }
+            diagnosticSink?("sleep day=\(holdDay) held: sleep score and recovery wait until the wearer is up", nil)
+        }
+
         // Persist the computed scores under a dedicated "-noop" source so the WHOLE dashboard
         // (Today / Recovery / Strain / Sleep / Trends), not just this screen, reads them. The
         // Repository merges these UNDER any imported "my-whoop" rows, so a real WHOOP import
@@ -2545,6 +2566,10 @@ final class IntelligenceEngine: ObservableObject {
         do {
             // Repair only the days actually recomputed. A full-history repair must not erase
             // older cached scores/provenance whose raw inputs are no longer retained.
+            // Fork-only (phone-hub): the series is upsert-only, so an early score has to be deleted.
+            if nightHold.isHeld {
+                try await store.deleteMetricSeriesPoint(deviceId: computedId, day: holdDay, key: "sleep_performance")
+            }
             let dailiesByDay = Dictionary(grouping: persistedDailies, by: \.day)
             let restPointsByDay = Dictionary(grouping: restPoints, by: \.day)
             let provenanceByDay = Dictionary(grouping: provenanceByCell.values, by: \.day)
@@ -2570,6 +2595,12 @@ final class IntelligenceEngine: ObservableObject {
             diagnosticSink?("re-score: daily persistence failed; history repair remains pending", nil)
             return
         }
+        // Fork-only (phone-hub): a release reloads the saved rows at once. The refresh at the end of the pass comes
+        // much later, or never if a save below fails, and until then the last score would be carried again.
+        let wasHeld = NightHoldState.shared.isHeld(day: holdDay)
+        NightHoldState.shared.record(nightHold, day: holdDay, now: now)
+        if wasHeld, !nightHold.isHeld { await repo.refresh() }
+        nightHoldWatcher.startIfHeld()
 
         // Now evict only the STALE computed rows in the window , those a prior (e.g. UTC-keyed) run left
         // behind that the current local-keyed run no longer produces. Read the window, diff against the

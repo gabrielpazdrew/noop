@@ -262,6 +262,7 @@ final class AppModel: ObservableObject {
         // was computed per day. `live` is captured strongly (created just above) , the engine outlives the
         // app session, so there's no retain-cycle risk worth a weak dance here. (Sleep overhaul §2.5.)
         self.intelligence.diagnosticSink = { [live] line, domain in live.append(log: line, domain: domain) }
+        self.intelligence.nightHoldWatcher.recheck = { [weak self] in await self?.recheckNightHold() } // fork-only (phone-hub)
         // Workouts & GPS test mode (Test Centre): wire the Repository (auto-detect inputs/why + cross-source
         // dedup decisions) and the GPS recorder (fix-progress) tagged sinks to the SAME shareable strap log.
         // Each emitter re-checks `TestCentre.active(.workouts)` before building a line, so these wirings are
@@ -716,6 +717,12 @@ final class AppModel: ObservableObject {
     /// a question whose answer is already known to be "yes, there is work".
     func runDeferredRescoreIfOwed() async {
         await intelligence.runSleepWearRescoreIfNeeded()
+        // Fork-only (phone-hub): a held night whose cap passed while the app was suspended is released here.
+        if !RescoreBackgroundScheduler.isRescoreOwed,
+           NightHoldState.shared.capIsDue(now: Int(Date().timeIntervalSince1970)) {
+            await recheckNightHold()
+            return
+        }
         // A pass already running here holds the owed mark itself and settles it when it finishes; forcing
         // another would only queue a second full pass behind it.
         guard RescoreBackgroundScheduler.isRescoreOwed, !intelligence.computing else { return }
@@ -741,6 +748,21 @@ final class AppModel: ObservableObject {
         // not scored yet and only reached Health on some later foreground. This is the first moment they
         // exist. The bridge coalesces a call that lands during an in-flight write-back.
         await healthWriteBack?()
+        #endif
+    }
+
+    /// Fork-only (phone-hub): one look at a held night (NightHoldWatcher). The surfaces outside the app are
+    /// refreshed only once it is released; a night still held has nothing new to show them.
+    private func recheckNightHold() async {
+        await RescoreBackgroundScheduler.run(passInProgress: intelligence.computing,
+                                             log: { [live] line in live.append(log: line) }) {
+            await intelligence.analyzeRecent(skipIfUnchanged: true, triggerLabel: "night-hold")
+        }
+        #if os(iOS)
+        guard NightHoldState.shared.heldWake == nil else { return }
+        await WidgetSnapshot.publish(from: self)
+        await healthWriteBack?()
+        HubUploader.backfillFinished()
         #endif
     }
 

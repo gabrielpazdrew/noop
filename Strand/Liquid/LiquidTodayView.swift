@@ -1206,7 +1206,8 @@ struct LiquidTodayView: View {
                         // readiness one-liner here — the same swap classic makes (`calibrationDetail ??
                         // synthesisCardDetail`), so the count the short greeting pill can't carry lands in
                         // the card and both Today screens read identically.
-                        Text(chargeDisplay.calibrationDetail ?? synthLine)
+                        Text(chargeDisplay == .settling ? NightHold.waitingDetail // fork-only (phone-hub)
+                             : chargeDisplay.calibrationDetail ?? synthLine)
                             .font(StrandFont.body).foregroundStyle(StrandPalette.textPrimary)
                             .fixedSize(horizontal: false, vertical: true)
                         // The reason the count is not moving, when nights are arriving empty. Sits under
@@ -1232,7 +1233,7 @@ struct LiquidTodayView: View {
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                         }
-                        if synthesisExpanded {
+                        if synthesisExpanded, chargeDisplay != .settling {
                             Text(LocalizedStringKey(readiness.summary)).font(StrandFont.caption)
                                 .foregroundStyle(StrandPalette.textSecondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -1641,7 +1642,9 @@ struct LiquidTodayView: View {
         let day = resolveDisplayDay()
         cachedDisplayDay = day
         await reloadRRUnitPolicy()
-        cachedReadiness = ReadinessEngine.evaluate(days: repo.days, today: day?.day)
+        // Fork-only (phone-hub): today's scores are waiting (NightHold), so nothing carries and nothing is judged.
+        let nightHeld = selectedDayOffset == 0 && NightHoldState.shared.isHeld(day: day?.day ?? selectedDayKey)
+        cachedReadiness = ReadinessEngine.evaluate(days: nightHeld ? [] : repo.days, today: day?.day)
         // Prior-day vitals carry, resolved ONCE here (never in body). Bound to today's own key so it can't
         // echo today's still-forming row; only on today (a past day's own row is the whole story).
         let tkey = cachedDisplayDay?.day ?? selectedDayKey
@@ -1661,7 +1664,7 @@ struct LiquidTodayView: View {
             : nil
         let priorScored = TodayView.lastScoredRecoveryDay(
             days: repo.days, selectedDayKey: tkey,
-            isToday: selectedDayOffset == 0,
+            isToday: selectedDayOffset == 0 && !nightHeld,
             todayScored: day?.recovery != nil,
             isCalibrating: calNights != nil
         )
@@ -1669,7 +1672,7 @@ struct LiquidTodayView: View {
             todayRecovery: day?.recovery,
             priorScored: priorScored,
             calibrationNights: calNights,
-            todayKey: tkey)
+            todayKey: tkey, held: nightHeld)
 
         let cal = Calendar.current
         let dayStart = cal.startOfDay(for: selectedLogicalDay)
@@ -1751,7 +1754,7 @@ struct LiquidTodayView: View {
         // the Rest hero's No-Data/calibrating state (same empty treatment Effort uses) instead of freezing.
         restScore = TodayView.freshRestScore(
             todayValue: restByDay[selectedDayKey], lastDay: restSeries.last?.day,
-            lastValue: restSeries.last?.value, isTodaySelected: selectedDayOffset == 0,
+            lastValue: restSeries.last?.value, isTodaySelected: selectedDayOffset == 0 && !nightHeld,
             todayKey: selectedDayKey)
         // StressModel loops the full history to build its baseline — run it OFF the main actor so a big
         // history doesn't stutter the UI. Snapshot the inputs (value types) into the detached task.
@@ -2783,6 +2786,8 @@ extension LiquidTodayView {
         case carried(pct: Double, caption: String)
         /// Pre-seed-gate: the baseline is still learning and owns its own "N of 4 nights" copy.
         case calibrating(nights: Int)
+        /// Fork-only (phone-hub): today's night is scored but held until the wearer is clearly up.
+        case settling
         /// Nothing honest to show — no score, no prior night, and not calibrating.
         case noData
 
@@ -2792,7 +2797,7 @@ extension LiquidTodayView {
             switch self {
             case .scored(let p): return p
             case .carried(let p, _): return p
-            case .calibrating, .noData: return nil
+            case .calibrating, .settling, .noData: return nil
             }
         }
 
@@ -2806,6 +2811,7 @@ extension LiquidTodayView {
             case .scored: return String(localized: "Solid")
             case .carried: return String(localized: "Last night")
             case .calibrating: return String(localized: "Calibrating")
+            case .settling: return NightHold.waitingTitle
             case .noData: return String(localized: "No data")
             }
         }
@@ -2832,8 +2838,9 @@ extension LiquidTodayView {
         }
 
         static func resolve(todayRecovery: Double?, priorScored: DailyMetric?,
-                            calibrationNights: Int?, todayKey: String) -> ChargeDisplay {
+                            calibrationNights: Int?, todayKey: String, held: Bool = false) -> ChargeDisplay {
             if let pct = todayRecovery { return .scored(pct: pct) }
+            if held { return .settling }
             // Calibration owns its own copy and beats the carry — mid-calibration there is no trustworthy
             // prior score to stand in. Mirrors `lastScoredRecoveryDay`, which returns nil when calibrating.
             if let n = calibrationNights { return .calibrating(nights: n) }

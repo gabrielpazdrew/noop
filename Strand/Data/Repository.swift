@@ -574,16 +574,19 @@ final class Repository: ObservableObject {
         let now = Date()
         return Repository.resolveToday(days: days,
                                        logicalKey: Repository.logicalDayKey(now),
-                                       localKey: Repository.localDayKey(now))
+                                       localKey: Repository.localDayKey(now),
+                                       isHeld: NightHoldState.shared.isHeld(day:))
     }
 
     /// Pure resolver behind `today` (extracted so the #304 boundary is testable without a live clock):
     /// prefer the LOCAL-calendar-day row when it differs from the logical day AND has a banked night
     /// (`totalSleepMin != nil`); otherwise the logical-day row (preserving the #144 anti-blank guard).
     /// `localKey == logicalKey` (the common daytime case) collapses to the plain logical-day lookup.
-    nonisolated static func resolveToday(days: [DailyMetric], logicalKey: String, localKey: String) -> DailyMetric? {
+    nonisolated static func resolveToday(days: [DailyMetric], logicalKey: String, localKey: String,
+                                         isHeld: (String) -> Bool = { _ in false }) -> DailyMetric? {
+        // Fork-only (phone-hub): a held night is banked too, its sleep total is just waiting (NightHold).
         if localKey != logicalKey,
-           let localRow = days.last(where: { $0.day == localKey && $0.totalSleepMin != nil }) {
+           let localRow = days.last(where: { $0.day == localKey && ($0.totalSleepMin != nil || isHeld(localKey)) }) {
             return localRow
         }
         return days.last(where: { $0.day == logicalKey })
@@ -602,9 +605,12 @@ final class Repository: ObservableObject {
     /// on. The `$0.day < carriedKey` bound (`carriedKey` = today's own key) mirrors
     /// `TodayView.lastScoredRecoveryDay` + its #547 future-day guard, so a stale or stray future-dated
     /// scored row can never re-surface AS today.
-    nonisolated static func widgetAnchor(days: [DailyMetric], logicalKey: String, localKey: String) -> DailyMetric? {
-        let todayRow = resolveToday(days: days, logicalKey: logicalKey, localKey: localKey)
+    nonisolated static func widgetAnchor(days: [DailyMetric], logicalKey: String, localKey: String,
+                                         isHeld: (String) -> Bool = { _ in false }) -> DailyMetric? {
+        let todayRow = resolveToday(days: days, logicalKey: logicalKey, localKey: localKey, isHeld: isHeld)
         if todayRow?.recovery != nil { return todayRow }
+        // Fork-only (phone-hub): these surfaces can't say "waiting", so they show a dash, not the last score.
+        if let todayRow, isHeld(todayRow.day) { return todayRow }
         let carriedKey = todayRow?.day ?? logicalKey
         return days.last(where: { $0.recovery != nil && $0.day < carriedKey })
     }
@@ -616,7 +622,8 @@ final class Repository: ObservableObject {
     /// publish, the watch snapshot build, the Live Activity onReceive closures) already runs on the
     /// MainActor. Tests call the pure 3-arg overload above instead.
     static func widgetAnchor(days: [DailyMetric], now: Date = Date()) -> DailyMetric? {
-        widgetAnchor(days: days, logicalKey: logicalDayKey(now), localKey: localDayKey(now))
+        widgetAnchor(days: days, logicalKey: logicalDayKey(now), localKey: localDayKey(now),
+                     isHeld: NightHoldState.shared.isHeld(day:))
     }
 
     /// #1051-shaped memo for the anchor resolve on the high-frequency live surfaces. Not @Published — pure
@@ -633,7 +640,7 @@ final class Repository: ObservableObject {
             seq: refreshSeq,
             logicalKey: Self.logicalDayKey(now),
             localKey: Self.localDayKey(now)
-        ) { Repository.widgetAnchor(days: $0, logicalKey: $1, localKey: $2) }
+        ) { Repository.widgetAnchor(days: $0, logicalKey: $1, localKey: $2, isHeld: NightHoldState.shared.isHeld(day:)) }
     }
 
     /// The recovery-INDEPENDENT overnight-vitals carry (the durable fix for the v8 Today rollover blank):

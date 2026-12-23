@@ -533,6 +533,9 @@ targets:
       - StrandiOS/WakeAlarm/Core
       # Fork-only (phone-hub, link): the Foundation-only bond-loop pause / link-request rules.
       - Strand/BLE/ForkLinkRecovery.swift
+      # Fork-only (phone-hub, night hold): the pure rule that holds the morning scores until the wearer is up.
+      - StrandiOSTests/NightHold
+      - Strand/Data/NightHold.swift
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
